@@ -4,7 +4,6 @@ using System.Net.Sockets;
 using System.Text;
 using System.Buffers.Binary;
 
-
 var meter1 = new MeterHub.Core.Meter("ISK-001");
 var meter2 = new MeterHub.Core.Meter("ISK-002");
 

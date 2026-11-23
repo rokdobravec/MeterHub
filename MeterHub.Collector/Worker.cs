@@ -1,13 +1,16 @@
 using System.Globalization;
 using System.Net.Sockets;
 using MeterHub.Core;
+using MeterHub.Data;
+using Microsoft.EntityFrameworkCore;
 
 namespace MeterHub.Collector;
 
-public class Worker(ILogger<Worker> logger) : BackgroundService
+public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext> dbFactory) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var counter = 0;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -31,6 +34,25 @@ public class Worker(ILogger<Worker> logger) : BackgroundService
 
                 logger.LogDebug("Received: {Hex}", Convert.ToHexString(buffer));
                 var reading = PacketParser.Parse(buffer);
+
+                // save reading to database
+                await using var db = await dbFactory.CreateDbContextAsync(stoppingToken);
+                db.Readings.Add(reading);
+                await db.SaveChangesAsync(stoppingToken);
+
+                // output of readings num and total value every 5 readings
+                counter++;
+                if (counter % 5 == 0)
+                {
+                    int total = await db.Readings.CountAsync(stoppingToken);
+
+                    double lastHour = await db.Readings
+                        .Where(r => r.Timestamp > DateTime.Now.AddHours(-1))
+                        .SumAsync(r => r.Value, stoppingToken);
+                    
+                    logger.LogInformation("Readings: {Total}, Last Hour: {LastHour} kWh", total, lastHour);
+                }
+                
 
                 logger.LogInformation("Prebrano: {Serial} = {Value} kWh ob {Time}",
                     reading.MeterSerial, reading.Value, reading.Timestamp);
