@@ -48,7 +48,8 @@ namespace MeterHub.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("MeterSerial", "Timestamp");
+                    b.HasIndex("MeterSerial", "ObisCode", "Timestamp")
+                        .IsUnique();
 
                     b.ToTable("Readings");
                 });

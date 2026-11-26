@@ -13,7 +13,7 @@ public class MeterHubDbContext(DbContextOptions<MeterHubDbContext> options) : Db
         {
             e.Property(r => r.MeterSerial).HasMaxLength(20);
             e.Property(r => r.ObisCode).HasMaxLength(20);
-            e.HasIndex(r => new { r.MeterSerial, r.Timestamp });   // index for faster queries by meter and timestamp
+            e.HasIndex(r => new { r.MeterSerial, r.ObisCode, r.Timestamp }).IsUnique()  ;   // index for faster queries by meter and timestamp
         });
     }
 }

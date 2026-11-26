@@ -134,7 +134,7 @@ static async Task HandleClientAsync(TcpClient client)
             packet[10] = 255;
 
             // bytes 11–18: timestamp (seconds since 1 Jan 1970)
-            long unixTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            long unixTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60 * 60;
             BinaryPrimitives.WriteInt64BigEndian(packet.AsSpan(11), unixTime);
 
             // bytes 19–22: value in Wh

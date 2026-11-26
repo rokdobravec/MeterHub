@@ -10,7 +10,8 @@ namespace MeterHub.Collector;
 public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext> dbFactory) : BackgroundService
 {
     private const int MeterCount = 100;          // meters ISK-001 .. ISK-100
-    private const int MaxParallel = 100;          // max simultaneous connections
+    private const int MaxParallel = 100;         // max simultaneous connections
+    private const int MaxAttempts = 3;           // read attempts per meter
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -38,22 +39,82 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
             Reading?[] results = await Task.WhenAll(tasks);
             var readings = results.Where(r => r != null).Select(r => r!).ToList();
 
-            // bulk insert: all readings in one SaveChanges
-            await using (var db = await dbFactory.CreateDbContextAsync(stoppingToken))
+            int newCount = 0;
+
+            // a database failure must not stop the collector
+            try
             {
-                db.Readings.AddRange(readings);
-                await db.SaveChangesAsync(stoppingToken);
+                newCount = await SaveNewReadingsAsync(readings, stoppingToken);
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogError(ex, "Saving {Count} readings failed", readings.Count);
             }
 
-            logger.LogInformation("Cycle done: {Ok}/{Total} meters read in {Ms} ms",
-                readings.Count, MeterCount, sw.ElapsedMilliseconds);
+            logger.LogInformation(
+                "Cycle done: {Ok}/{Total} read, {New} new, {Dup} duplicates, {Ms} ms",
+                readings.Count, MeterCount, newCount, readings.Count - newCount, sw.ElapsedMilliseconds);
 
             await Task.Delay(10_000, stoppingToken);         // next cycle in 10 s
         }
     }
 
-    // reads one meter; returns null if it fails (timeout, connection error, bad packet)
+    // saves only readings that are not in the database yet (idempotency); returns how many were saved
+    private async Task<int> SaveNewReadingsAsync(List<Reading> readings, CancellationToken stoppingToken)
+    {
+        if (readings.Count == 0)
+        {
+            return 0;
+        }
+
+        await using var db = await dbFactory.CreateDbContextAsync(stoppingToken);
+
+        var serials = readings.Select(r => r.MeterSerial).Distinct().ToList();
+        var minTs = readings.Min(r => r.Timestamp);
+
+        // keys that already exist for these meters since the oldest new reading
+        var existingKeys = (await db.Readings
+                .Where(r => serials.Contains(r.MeterSerial) && r.Timestamp >= minTs)
+                .Select(r => new { r.MeterSerial, r.ObisCode, r.Timestamp })
+                .ToListAsync(stoppingToken))
+            .Select(e => (e.MeterSerial, e.ObisCode, e.Timestamp))
+            .ToHashSet();
+
+        // keep only readings whose key is not in the database
+        var newReadings = readings
+            .Where(r => !existingKeys.Contains((r.MeterSerial, r.ObisCode, r.Timestamp)))
+            .ToList();
+
+        db.Readings.AddRange(newReadings);
+        await db.SaveChangesAsync(stoppingToken);
+
+        return newReadings.Count;
+    }
+
+    // reads one meter with retries and exponential backoff (500 ms, 1000 ms ...)
     private async Task<Reading?> ReadMeterAsync(uint meterId, CancellationToken stoppingToken)
+    {
+        for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+        {
+            var reading = await ReadOnceAsync(meterId, stoppingToken);
+            if (reading is not null)
+            {
+                return reading;
+            }
+
+            if (attempt < MaxAttempts)
+            {
+                TimeSpan delay = TimeSpan.FromMilliseconds(500 * Math.Pow(2, attempt - 1));
+                await Task.Delay(delay, stoppingToken);
+            }
+        }
+
+        logger.LogWarning("Meter {Id} failed after {Attempts} attempts", meterId, MaxAttempts);
+        return null;
+    }
+
+    // one attempt; returns null if it fails (timeout, connection error, bad packet)
+    private async Task<Reading?> ReadOnceAsync(uint meterId, CancellationToken stoppingToken)
     {
         try
         {
@@ -74,11 +135,11 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
         {
-            logger.LogWarning("Meter {Id} timeout", meterId);
+            logger.LogDebug("Meter {Id} timeout", meterId);
         }
         catch (Exception ex)
         {
-            logger.LogWarning("Meter {Id} failed: {Message}", meterId, ex.Message);
+            logger.LogDebug("Meter {Id} failed: {Message}", meterId, ex.Message);
         }
         return null;
     }
