@@ -1,4 +1,5 @@
-using System.Globalization;
+using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net.Sockets;
 using MeterHub.Core;
 using MeterHub.Data;
@@ -8,81 +9,77 @@ namespace MeterHub.Collector;
 
 public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext> dbFactory) : BackgroundService
 {
+    private const int MeterCount = 100;          // meters ISK-001 .. ISK-100
+    private const int MaxParallel = 100;          // max simultaneous connections
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var counter = 0;
+        var meterIds = Enumerable.Range(1, MeterCount).Select(i => (uint)i).ToList();
+        using var limiter = new SemaphoreSlim(MaxParallel);
+
         while (!stoppingToken.IsCancellationRequested)
         {
-            try
+            var sw = Stopwatch.StartNew();
+
+            // start reading all meters, at most MaxParallel at a time
+            var tasks = meterIds.Select(async id =>
             {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken); // linked token
-                timeout.CancelAfter(TimeSpan.FromSeconds(3)); // cancel after 3s if no response
-
-                using var client = new TcpClient();
-                await client.ConnectAsync("127.0.0.1", 5000, timeout.Token); // connect to the simulator
-
-                // text packet
-                // using var reader = new StreamReader(client.GetStream());
-                // string text = await reader.ReadToEndAsync(timeout.Token);
-                // string[] parts = text.Split(';');
-                // var reading = Reading(parts);
-
-                // binary packet
-                var stream = client.GetStream();
-                byte[] buffer = new byte[PacketParser.PacketLength];
-                await stream.ReadExactlyAsync(buffer, timeout.Token); // read exactly 23 bytes
-
-                logger.LogDebug("Received: {Hex}", Convert.ToHexString(buffer));
-                var reading = PacketParser.Parse(buffer);
-
-                // save reading to database
-                await using var db = await dbFactory.CreateDbContextAsync(stoppingToken);
-                db.Readings.Add(reading);
-                await db.SaveChangesAsync(stoppingToken);
-
-                // output of readings num and total value every 5 readings
-                counter++;
-                if (counter % 5 == 0)
+                await limiter.WaitAsync(stoppingToken);      // wait for a free slot
+                try
                 {
-                    int total = await db.Readings.CountAsync(stoppingToken);
-
-                    double lastHour = await db.Readings
-                        .Where(r => r.Timestamp > DateTime.Now.AddHours(-1))
-                        .SumAsync(r => r.Value, stoppingToken);
-                    
-                    logger.LogInformation("Readings: {Total}, Last Hour: {LastHour} kWh", total, lastHour);
+                    return await ReadMeterAsync(id, stoppingToken);
                 }
-                
+                finally
+                {
+                    limiter.Release();                       // free the slot
+                }
+            });
 
-                logger.LogInformation("Prebrano: {Serial} = {Value} kWh ob {Time}",
-                    reading.MeterSerial, reading.Value, reading.Timestamp);
-            }
-            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+            Reading?[] results = await Task.WhenAll(tasks);
+            var readings = results.Where(r => r != null).Select(r => r!).ToList();
+
+            // bulk insert: all readings in one SaveChanges
+            await using (var db = await dbFactory.CreateDbContextAsync(stoppingToken))
             {
-                logger.LogWarning("Meter did not respond within 3 seconds");
-            }
-            catch (SocketException ex)
-            {
-                logger.LogError("Connection failed: {Message}", ex.Message);
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Unexpected error while reading meter");
+                db.Readings.AddRange(readings);
+                await db.SaveChangesAsync(stoppingToken);
             }
 
-            await Task.Delay(5000, stoppingToken);
+            logger.LogInformation("Cycle done: {Ok}/{Total} meters read in {Ms} ms",
+                readings.Count, MeterCount, sw.ElapsedMilliseconds);
+
+            await Task.Delay(10_000, stoppingToken);         // next cycle in 10 s
         }
     }
 
-    // OLD: parse text reading – no longer used
-    // private static Reading Reading(string[] parts)
-    // {
-    //     return new Reading
-    //     {
-    //         MeterSerial = parts[0],
-    //         ObisCode = parts[1],
-    //         Timestamp = DateTime.Parse(parts[2]),
-    //         Value = double.Parse(parts[3], CultureInfo.InvariantCulture)
-    //     };
-    // }
+    // reads one meter; returns null if it fails (timeout, connection error, bad packet)
+    private async Task<Reading?> ReadMeterAsync(uint meterId, CancellationToken stoppingToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+
+            using var client = new TcpClient();
+            await client.ConnectAsync("127.0.0.1", 5000, timeout.Token);
+            var stream = client.GetStream();
+
+            byte[] request = new byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(request, meterId);
+            await stream.WriteAsync(request, timeout.Token);
+
+            byte[] buffer = new byte[PacketParser.PacketLength];
+            await stream.ReadExactlyAsync(buffer, timeout.Token);
+            return PacketParser.Parse(buffer);
+        }
+        catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+        {
+            logger.LogWarning("Meter {Id} timeout", meterId);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Meter {Id} failed: {Message}", meterId, ex.Message);
+        }
+        return null;
+    }
 }

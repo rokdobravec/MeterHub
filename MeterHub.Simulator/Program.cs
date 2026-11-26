@@ -88,55 +88,68 @@ var meter2 = new MeterHub.Core.Meter("ISK-002");
 //     Console.WriteLine($"Error adding reading: {ex.Message}");
 // }
 
-
-// TCP strežnik
+// TCP server
 var listener = new TcpListener(IPAddress.Loopback, 5000);
 listener.Start();
-Console.WriteLine("Posluša na vratih 5000...");
+Console.WriteLine("Listening on port 5000...");
 
 while (true)
 {
-    using TcpClient client = await listener.AcceptTcpClientAsync();
-    NetworkStream stream = client.GetStream();
+    TcpClient client = await listener.AcceptTcpClientAsync();
+    _ = HandleClientAsync(client);   // handle in background, accept next connection immediately
+}
 
-    // sending plain text
-    // double value = Random.Shared.NextDouble() * 10;          // random value 0–10 kWh
-    // string text = $"ISK-001;1-0:1.8.0;{DateTime.Now:s};{value:F2}";
-    // byte[] bytes = Encoding.UTF8.GetBytes(text);
-    // await Task.Delay(Random.Shared.Next(0, 5000));            // simulate a slow meter
-    // await stream.WriteAsync(bytes);
-    // Console.WriteLine($"Sent: {text}");
+// handles one connection: read request (meter ID), send packet for that meter
+static async Task HandleClientAsync(TcpClient client)
+{
+    try
+    {
+        using (client)
+        {
+            NetworkStream stream = client.GetStream();
 
-    // random value in Wh (whole number, 0–9999) than listener will divide by 1000 to get kWh
-    uint valueWh = (uint)Random.Shared.Next(0, 10000);
+            // request: 4 bytes = meter ID
+            byte[] request = new byte[4];
+            await stream.ReadExactlyAsync(request);
+            uint meterId = BinaryPrimitives.ReadUInt32BigEndian(request);
 
-    // empty 23-byte packet
-    byte[] packet = new byte[23];
+            // random value in Wh (0–9999), collector divides by 1000 to get kWh
+            uint valueWh = (uint)Random.Shared.Next(0, 10000);
 
-    //start byte
-    packet[0] = 0x7E;
+            // empty 23-byte packet
+            byte[] packet = new byte[23];
 
-    // bytes 1–4: meter ID (1 = ISK-001)
-    BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(1), 1);
+            // byte 0: start byte
+            packet[0] = 0x7E;
 
-    // bytes 5–10: OBIS code 1-0:1.8.0.255
-    packet[5] = 1;
-    packet[6] = 0;
-    packet[7] = 1;
-    packet[8] = 8;
-    packet[9] = 0;
-    packet[10] = 255;
+            // bytes 1–4: meter ID
+            BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(1), meterId);
 
-    // bytes 11–18: timestamp (seconds since 1 Jan 1970)
-    long unixTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    BinaryPrimitives.WriteInt64BigEndian(packet.AsSpan(11), unixTime);
+            // bytes 5–10: OBIS code 1-0:1.8.0.255
+            packet[5] = 1;
+            packet[6] = 0;
+            packet[7] = 1;
+            packet[8] = 8;
+            packet[9] = 0;
+            packet[10] = 255;
 
-    // bytes 19–22: value in Wh
-    BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(19), valueWh);
+            // bytes 11–18: timestamp (seconds since 1 Jan 1970)
+            long unixTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            BinaryPrimitives.WriteInt64BigEndian(packet.AsSpan(11), unixTime);
 
-    await Task.Delay(Random.Shared.Next(0, 5000));   // simulate a slow meter
-    await stream.WriteAsync(packet);                 // send the packet
-    Console.WriteLine($"Sent: {Convert.ToHexString(packet)}  ({valueWh} Wh)");
+            // bytes 19–22: value in Wh
+            BinaryPrimitives.WriteUInt32BigEndian(packet.AsSpan(19), valueWh);
+
+            await Task.Delay(Random.Shared.Next(0, 5000));   // simulate a slow meter
+            await stream.WriteAsync(packet);                 // send the packet
+            Console.WriteLine($"Sent: meter {meterId}, {valueWh} Wh");
+        }
+    }
+    catch (Exception ex)
+    {
+        // e.g. collector closed the connection because of timeout – simulator must keep running
+        Console.WriteLine($"Client error: {ex.Message}");
+    }
 }
 
 
