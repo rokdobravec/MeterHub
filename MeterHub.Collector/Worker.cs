@@ -39,7 +39,7 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
             Reading?[] results = await Task.WhenAll(tasks);
             var readings = results.Where(r => r != null).Select(r => r!).ToList();
 
-            int newCount = 0;
+            int? newCount = null;   // null = saving failed
 
             // a database failure must not stop the collector
             try
@@ -51,9 +51,18 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
                 logger.LogError(ex, "Saving {Count} readings failed", readings.Count);
             }
 
-            logger.LogInformation(
-                "Cycle done: {Ok}/{Total} read, {New} new, {Dup} duplicates, {Ms} ms",
-                readings.Count, MeterCount, newCount, readings.Count - newCount, sw.ElapsedMilliseconds);
+            if (newCount is int saved)
+            {
+                logger.LogInformation(
+                    "Cycle done: {Ok}/{Total} read, {New} new, {Dup} duplicates, {Ms} ms",
+                    readings.Count, MeterCount, saved, readings.Count - saved, sw.ElapsedMilliseconds);
+            }
+            else
+            {
+                logger.LogWarning(
+                    "Cycle done: {Ok}/{Total} read, NOT SAVED, {Ms} ms",
+                    readings.Count, MeterCount, sw.ElapsedMilliseconds);
+            }
 
             await Task.Delay(10_000, stoppingToken);         // next cycle in 10 s
         }
@@ -77,13 +86,11 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
                 .Where(r => serials.Contains(r.MeterSerial) && r.Timestamp >= minTs)
                 .Select(r => new { r.MeterSerial, r.ObisCode, r.Timestamp })
                 .ToListAsync(stoppingToken))
-            .Select(e => (e.MeterSerial, e.ObisCode, e.Timestamp))
+            .Select(e => (Serial: e.MeterSerial, Obis: e.ObisCode, Timestamp: e.Timestamp))
             .ToHashSet();
 
-        // keep only readings whose key is not in the database
-        var newReadings = readings
-            .Where(r => !existingKeys.Contains((r.MeterSerial, r.ObisCode, r.Timestamp)))
-            .ToList();
+        // pure filtering logic lives in Core so it can be unit tested
+        var newReadings = ReadingDeduplicator.FilterNew(readings, existingKeys);
 
         db.Readings.AddRange(newReadings);
         await db.SaveChangesAsync(stoppingToken);
