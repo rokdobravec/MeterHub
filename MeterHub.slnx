@@ -3,4 +3,5 @@
   <Project Path="MeterHub.Core/MeterHub.Core.csproj" />
   <Project Path="MeterHub.Data/MeterHub.Data.csproj" />
   <Project Path="MeterHub.Simulator/MeterHub.Simulator.csproj" />
+  <Project Path="MeterHub.Tests/MeterHub.Tests.csproj" />
 </Solution>
