@@ -4,19 +4,26 @@ using System.Net.Sockets;
 using MeterHub.Core;
 using MeterHub.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace MeterHub.Collector;
 
-public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext> dbFactory) : BackgroundService
+public class Worker(
+    ILogger<Worker> logger,
+    IDbContextFactory<MeterHubDbContext> dbFactory,
+    IOptions<CollectorOptions> options) : BackgroundService
 {
-    private const int MeterCount = 100;          // meters ISK-001 .. ISK-100
-    private const int MaxParallel = 100;         // max simultaneous connections
-    private const int MaxAttempts = 3;           // read attempts per meter
+    // settings from the "Collector" section of appsettings.json
+    private readonly CollectorOptions _opt = options.Value;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var meterIds = Enumerable.Range(1, MeterCount).Select(i => (uint)i).ToList();
-        using var limiter = new SemaphoreSlim(MaxParallel);
+        logger.LogInformation(
+            "Collector started: {Meters} meters at {Host}:{Port}, max {Parallel} parallel, every {Cycle} s",
+            _opt.MeterCount, _opt.Host, _opt.Port, _opt.MaxParallel, _opt.CycleSeconds);
+
+        var meterIds = Enumerable.Range(1, _opt.MeterCount).Select(i => (uint)i).ToList();
+        using var limiter = new SemaphoreSlim(_opt.MaxParallel);
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -55,16 +62,16 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
             {
                 logger.LogInformation(
                     "Cycle done: {Ok}/{Total} read, {New} new, {Dup} duplicates, {Ms} ms",
-                    readings.Count, MeterCount, saved, readings.Count - saved, sw.ElapsedMilliseconds);
+                    readings.Count, _opt.MeterCount, saved, readings.Count - saved, sw.ElapsedMilliseconds);
             }
             else
             {
                 logger.LogWarning(
                     "Cycle done: {Ok}/{Total} read, NOT SAVED, {Ms} ms",
-                    readings.Count, MeterCount, sw.ElapsedMilliseconds);
+                    readings.Count, _opt.MeterCount, sw.ElapsedMilliseconds);
             }
 
-            await Task.Delay(10_000, stoppingToken);         // next cycle in 10 s
+            await Task.Delay(TimeSpan.FromSeconds(_opt.CycleSeconds), stoppingToken);   // wait for next cycle
         }
     }
 
@@ -101,7 +108,7 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
     // reads one meter with retries and exponential backoff (500 ms, 1000 ms ...)
     private async Task<Reading?> ReadMeterAsync(uint meterId, CancellationToken stoppingToken)
     {
-        for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+        for (int attempt = 1; attempt <= _opt.MaxAttempts; attempt++)
         {
             var reading = await ReadOnceAsync(meterId, stoppingToken);
             if (reading is not null)
@@ -109,14 +116,14 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
                 return reading;
             }
 
-            if (attempt < MaxAttempts)
+            if (attempt < _opt.MaxAttempts)
             {
                 TimeSpan delay = TimeSpan.FromMilliseconds(500 * Math.Pow(2, attempt - 1));
                 await Task.Delay(delay, stoppingToken);
             }
         }
 
-        logger.LogWarning("Meter {Id} failed after {Attempts} attempts", meterId, MaxAttempts);
+        logger.LogWarning("Meter {Id} failed after {Attempts} attempts", meterId, _opt.MaxAttempts);
         return null;
     }
 
@@ -126,10 +133,10 @@ public class Worker(ILogger<Worker> logger, IDbContextFactory<MeterHubDbContext>
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            timeout.CancelAfter(TimeSpan.FromSeconds(_opt.TimeoutSeconds));
 
             using var client = new TcpClient();
-            await client.ConnectAsync("127.0.0.1", 5000, timeout.Token);
+            await client.ConnectAsync(_opt.Host, _opt.Port, timeout.Token);
             var stream = client.GetStream();
 
             byte[] request = new byte[4];
