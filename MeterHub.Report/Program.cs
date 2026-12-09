@@ -2,9 +2,6 @@ using System.Diagnostics;
 using MeterHub.Report;
 using Microsoft.Extensions.Configuration;
 
-// usage:  dotnet run --project MeterHub.Report -- [hours] [meter]
-// example: dotnet run --project MeterHub.Report -- 24 ISK-007
-
 // configuration: appsettings.json, overridden by user-secrets (on the Mac they point to the Docker database)
 var config = new ConfigurationBuilder()
     .SetBasePath(AppContext.BaseDirectory)
